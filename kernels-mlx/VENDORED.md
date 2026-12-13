@@ -10,7 +10,7 @@ preserved here as `COPYING` and applies to every file in this directory.
 ## Upstream commit
 
 ```text
-06eb7483f03bca49a80e596f4089d02a507a2cf9  (2026-10-10)
+afac18fc1745e424ed4ed8c5576cbf6d1680a180  (2026-12-12)
 ```
 
 The full upstream path is preserved under
