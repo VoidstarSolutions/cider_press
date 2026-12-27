@@ -11,6 +11,15 @@ constant bool bool_mask [[function_constant(23)]];
 constant bool float_mask [[function_constant(24)]];
 constant bool has_sinks [[function_constant(25)]];
 constant int blocks [[function_constant(26)]];
+constant int window_size [[function_constant(27)]];
+constant bool has_window = window_size > 0;
+
+// Visible keys [lo, hi) of the query at position pos
+METAL_FUNC int2 window_range(int pos, int N) {
+  int lo = max(0, pos - window_size + 1);
+  int64_t hi = do_causal ? (int64_t(pos) + 1) : (int64_t(pos) + window_size);
+  return int2(lo, min(int64_t(N), hi));
+}
 
 template <typename T, int D, int V = D>
 [[kernel]] void sdpa_vector(
@@ -81,6 +90,26 @@ template <typename T, int D, int V = D>
 
   out += o_offset * V + simd_gid * v_per_thread;
 
+  // Restrict the keys to the window
+  int lo = 0;
+  int hi = N;
+  if (has_window) {
+    // Offset = kL - qL = N - tpg.y
+    auto range = window_range(N - int(tpg.y) + int(q_seq_idx), N);
+    lo = range.x;
+    hi = range.y;
+
+    // Move all arrays ahead by lo
+    keys += lo * k_seq_stride;
+    values += lo * v_seq_stride;
+    if (bool_mask) {
+      bmask += lo * mask_kv_seq_stride;
+    }
+    if (float_mask) {
+      fmask += lo * mask_kv_seq_stride;
+    }
+  }
+
   // Read the query and 0 the output accumulator
   for (int i = 0; i < qk_per_thread; i++) {
     q[i] = static_cast<U>(scale) * queries[i];
@@ -96,15 +125,18 @@ template <typename T, int D, int V = D>
     sum_exp_score = 1;
   }
 
-  // For each key
-  for (int i = simd_gid; i < N; i += BN) {
+  // For each key in valid range
+  for (int i = lo + simd_gid; i < hi; i += BN) {
     bool use_key = true;
     if (do_causal) {
       use_key = i <= (N - int(tpg.y) + int(q_seq_idx));
-    } else if (bool_mask) {
-      use_key = bmask[0];
+    }
+
+    // Allow causal and array masking at the same time
+    if (bool_mask) {
+      use_key = use_key && bmask[0];
     } else if (float_mask) {
-      use_key = (fmask[0] >= Limits<T>::finite_min);
+      use_key = use_key && (fmask[0] >= Limits<T>::finite_min);
     }
     if (use_key) {
       // Read the key
@@ -177,7 +209,8 @@ template <typename T, int D, int V = D>
   }
 }
 
-template <typename T, int D, int V = D, int TK = 4>
+// Larger TK spills registers for head dim 512 (up to 3.6x slower on M5 Max).
+template <typename T, int D, int V = D, int TK = (D + V > 512 ? 2 : 4)>
 [[kernel]] void sdpa_vector_2pass_1(
     const device T* queries [[buffer(0)]],
     const device T* keys [[buffer(1)]],
@@ -209,9 +242,13 @@ template <typename T, int D, int V = D, int TK = 4>
   constexpr int qk_per_thread = D / BD;
   constexpr int v_per_thread = V / BD;
 
+  // For low-end GPUs with head dim 512 read from global memory directly to
+  // save registers.
+  constexpr bool prefetch = !(TK == 1 && D >= 512);
+
   typedef float U;
 
-  thread U q[qk_per_thread];
+  thread U q[prefetch ? qk_per_thread : 1];
   thread U o[v_per_thread] = {0};
 
   // Adjust positions
@@ -226,8 +263,9 @@ template <typename T, int D, int V = D, int TK = 4>
   const int num_q_heads = num_kv_heads * gqa_factor;
   const int q_batch_head_idx = (batch_idx * num_q_heads + q_head_idx);
   const int o_offset = q_batch_head_idx * q_seq_len + q_seq_idx;
-  const int q_offset =
-      query_transposed ? num_q_heads * q_seq_idx + q_batch_head_idx : o_offset;
+  const int q_offset = query_transposed
+      ? tpg.y * num_q_heads * q_seq_idx + q_batch_head_idx
+      : o_offset;
 
   queries += q_offset * D + simd_lid * qk_per_thread;
 
@@ -236,7 +274,8 @@ template <typename T, int D, int V = D, int TK = 4>
       simd_lid * qk_per_thread;
   values += kv_batch_head_idx * v_head_stride + block_idx * v_seq_stride +
       simd_lid * v_per_thread;
-  out += o_offset * blocks * V + block_idx * V + simd_lid * v_per_thread;
+  out +=
+      int64_t(o_offset) * blocks * V + block_idx * V + simd_lid * v_per_thread;
   if (bool_mask) {
     bmask += q_batch_head_idx * mask_head_stride +
         block_idx * mask_kv_seq_stride + q_seq_idx * mask_q_seq_stride;
@@ -245,12 +284,14 @@ template <typename T, int D, int V = D, int TK = 4>
     fmask += q_batch_head_idx * mask_head_stride +
         block_idx * mask_kv_seq_stride + q_seq_idx * mask_q_seq_stride;
   }
-  sums += o_offset * blocks + block_idx;
-  maxs += o_offset * blocks + block_idx;
+  sums += int64_t(o_offset) * blocks + block_idx;
+  maxs += int64_t(o_offset) * blocks + block_idx;
 
   // Read the query
-  for (int i = 0; i < qk_per_thread; i++) {
-    q[i] = static_cast<U>(scale) * queries[i];
+  if constexpr (prefetch) {
+    for (int i = 0; i < qk_per_thread; i++) {
+      q[i] = static_cast<U>(scale) * queries[i];
+    }
   }
 
   U max_score = Limits<U>::finite_min;
@@ -267,79 +308,138 @@ template <typename T, int D, int V = D, int TK = 4>
 
   // For each key
   int i = block_idx;
-  for (; i + (TK - 1) * blocks < N; i += blocks * TK) {
-    // Prefetch: issue all TK K/V loads first so the HW can overlap them.
-    T k_reg[TK][qk_per_thread];
-    T v_reg[TK][v_per_thread];
-    for (int t = 0; t < TK; t++) {
-      const device T* kp = keys + t * stride_k_tok;
-      for (int j = 0; j < qk_per_thread; j++) {
-        k_reg[t][j] = kp[j];
+
+  // Prepare for windows
+  int lo = 0;
+  int hi = N;
+
+  if (has_window) {
+    // The earliest valid key falls in the valid window for
+    // q_seq_idx = 0 -> pos = N - q_seq_len
+    // This is uniform across block ids
+    const int min_valid_key = max(0, N - q_seq_len - window_size + 1);
+
+    // We find if we can uniformly skip over some iterations of
+    // the loop over keys for all blocks
+    const int itr_sz = blocks * TK;
+
+    if (min_valid_key > itr_sz) {
+      const int min_valid_off = (min_valid_key / itr_sz) * itr_sz;
+
+      // Move the loop index up
+      i += min_valid_off;
+
+      // Move the buffer offsets up
+      keys += min_valid_off * k_seq_stride;
+      values += min_valid_off * v_seq_stride;
+      if (bool_mask) {
+        bmask += min_valid_off * mask_kv_seq_stride;
       }
-    }
-    for (int t = 0; t < TK; t++) {
-      const device T* vp = values + t * stride_v_tok;
-      for (int j = 0; j < v_per_thread; j++) {
-        v_reg[t][j] = vp[j];
+      if (float_mask) {
+        fmask += min_valid_off * mask_kv_seq_stride;
       }
     }
 
-    for (int t = 0; t < TK; t++) {
-      int ii = i + t * blocks;
-      bool use_key = true;
-      if (do_causal) {
-        use_key = ii <= (N - q_seq_len + int(q_seq_idx));
-      } else if (bool_mask) {
-        use_key = bmask[t * stride_mask_tok];
-      } else if (float_mask) {
-        use_key = (fmask[t * stride_mask_tok] >= Limits<T>::finite_min);
-      }
-      if (use_key) {
-        U score = 0;
+    // We set lo and hi for the specific q_seq_idx
+    auto range = window_range(N - q_seq_len + int(q_seq_idx), N);
+    lo = range.x;
+    hi = range.y;
+  }
+
+  // For each key
+  if constexpr (prefetch) {
+    for (; i + (TK - 1) * blocks < N; i += blocks * TK) {
+      // Prefetch: issue all TK K/V loads first so the HW can overlap them.
+      T k_reg[TK][qk_per_thread];
+      T v_reg[TK][v_per_thread];
+      for (int t = 0; t < TK; t++) {
+        const device T* kp = keys + t * stride_k_tok;
         for (int j = 0; j < qk_per_thread; j++) {
-          score += q[j] * static_cast<U>(k_reg[t][j]);
-        }
-        score = simd_sum(score);
-        if (float_mask) {
-          score += static_cast<U>(fmask[t * stride_mask_tok]);
-        }
-
-        U new_max = max(max_score, score);
-        U factor = fast::exp(max_score - new_max);
-        U exp_score = fast::exp(score - new_max);
-        max_score = new_max;
-        sum_exp_score = sum_exp_score * factor + exp_score;
-        for (int j = 0; j < v_per_thread; j++) {
-          o[j] = o[j] * factor + exp_score * static_cast<U>(v_reg[t][j]);
+          k_reg[t][j] = kp[j];
         }
       }
-    }
+      for (int t = 0; t < TK; t++) {
+        const device T* vp = values + t * stride_v_tok;
+        for (int j = 0; j < v_per_thread; j++) {
+          v_reg[t][j] = vp[j];
+        }
+      }
 
-    keys += TK * stride_k_tok;
-    values += TK * stride_v_tok;
-    if (bool_mask) {
-      bmask += TK * stride_mask_tok;
-    }
-    if (float_mask) {
-      fmask += TK * stride_mask_tok;
+      for (int t = 0; t < TK; t++) {
+        int ii = i + t * blocks;
+        bool use_key = true;
+        if (has_window) {
+          use_key = (ii >= lo) && (ii < hi);
+        } else if (do_causal) {
+          use_key = ii <= (N - q_seq_len + int(q_seq_idx));
+        }
+
+        if (bool_mask) {
+          use_key = use_key && bmask[t * stride_mask_tok];
+        } else if (float_mask) {
+          use_key =
+              use_key && (fmask[t * stride_mask_tok] >= Limits<T>::finite_min);
+        }
+
+        if (use_key) {
+          U score = 0;
+          for (int j = 0; j < qk_per_thread; j++) {
+            score += q[j] * static_cast<U>(k_reg[t][j]);
+          }
+          score = simd_sum(score);
+          if (float_mask) {
+            score += static_cast<U>(fmask[t * stride_mask_tok]);
+          }
+
+          U new_max = max(max_score, score);
+          U factor = fast::exp(max_score - new_max);
+          U exp_score = fast::exp(score - new_max);
+          max_score = new_max;
+          sum_exp_score = sum_exp_score * factor + exp_score;
+          for (int j = 0; j < v_per_thread; j++) {
+            o[j] = o[j] * factor + exp_score * static_cast<U>(v_reg[t][j]);
+          }
+        }
+      }
+
+      keys += TK * stride_k_tok;
+      values += TK * stride_v_tok;
+      if (bool_mask) {
+        bmask += TK * stride_mask_tok;
+      }
+      if (float_mask) {
+        fmask += TK * stride_mask_tok;
+      }
     }
   }
 
-  // Tail (fewer than TK remaining keys)
+  // Process remaining keys one at a time (all keys when !prefetch)
   for (; i < N; i += blocks) {
     bool use_key = true;
-    if (do_causal) {
+    if (has_window) {
+      use_key = (i >= lo) && (i < hi);
+    } else if (do_causal) {
       use_key = i <= (N - q_seq_len + int(q_seq_idx));
-    } else if (bool_mask) {
-      use_key = bmask[0];
+    }
+
+    if (bool_mask) {
+      use_key = use_key && bmask[0];
     } else if (float_mask) {
-      use_key = (fmask[0] >= Limits<T>::finite_min);
+      use_key = use_key && (fmask[0] >= Limits<T>::finite_min);
     }
     if (use_key) {
       // Compute the i-th score
       U score = 0;
-      for (int j = 0; j < qk_per_thread; j++) {
-        score += q[j] * keys[j];
+      if constexpr (prefetch) {
+        for (int j = 0; j < qk_per_thread; j++) {
+          score += q[j] * keys[j];
+        }
+      } else {
+#pragma clang loop unroll_count(4)
+        for (int j = 0; j < qk_per_thread; j++) {
+          score += (static_cast<U>(scale) * static_cast<U>(queries[j])) *
+              static_cast<U>(keys[j]);
+        }
       }
       score = simd_sum(score);
 
@@ -378,6 +478,13 @@ template <typename T, int D, int V = D, int TK = 4>
     maxs[0] = max_score;
   }
 
+  // Store half partials as block means to keep them in range.
+  if constexpr (metal::is_same_v<T, half>) {
+    U inv = sum_exp_score > 0 ? 1.0f / sum_exp_score : 0.0f;
+    for (int i = 0; i < v_per_thread; i++) {
+      o[i] *= inv;
+    }
+  }
   for (int i = 0; i < v_per_thread; i++) {
     out[i] = static_cast<T>(o[i]);
   }
@@ -518,6 +625,12 @@ template <typename T, int D, int V, int G, int HPT>
   const int o_offset = base_head + g;
   device T* op =
       out + o_offset * blocks * V + block_idx * V + simd_lid * v_per_thread;
+  if constexpr (metal::is_same_v<T, half>) {
+    U inv = denom > 0 ? 1.0f / denom : 0.0f;
+    for (int i = 0; i < v_per_thread; i++) {
+      acc[i] *= inv;
+    }
+  }
   for (int i = 0; i < v_per_thread; i++) {
     op[i] = static_cast<T>(acc[i]);
   }
@@ -551,9 +664,10 @@ template <typename T, int D>
   const int head_idx = tid.x;
   const int q_seq_idx = tid.y;
   const int q_offset = head_idx * tpg.y + q_seq_idx;
-  partials += q_offset * blocks * D + simd_gid * D + simd_lid * elem_per_thread;
-  sums += q_offset * blocks;
-  maxs += q_offset * blocks;
+  partials += int64_t(q_offset) * blocks * D + simd_gid * D +
+      simd_lid * elem_per_thread;
+  sums += int64_t(q_offset) * blocks;
+  maxs += int64_t(q_offset) * blocks;
   out += q_offset * D + simd_gid * elem_per_thread;
 
   // Set defaults
@@ -576,6 +690,9 @@ template <typename T, int D>
   // Reduce the sum exp and partials
   for (int b = 0; b < blocks / BN; ++b) {
     U factor = fast::exp(maxs[simd_gid] - max_score);
+    if constexpr (metal::is_same_v<T, half>) {
+      factor *= sums[simd_gid];
+    }
 
     // Update the output accumulator
     for (int i = 0; i < elem_per_thread; i++) {
@@ -599,6 +716,68 @@ template <typename T, int D>
   if (simd_lid == 0) {
     for (int i = 0; i < elem_per_thread; i++) {
       out[i] = static_cast<T>(o[i]);
+    }
+  }
+}
+
+template <typename T, int D>
+[[kernel]] void sdpa_split_reduce(
+    const device float* partials [[buffer(0)]],
+    const device float* sums [[buffer(1)]],
+    const device float* maxs [[buffer(2)]],
+    device T* out [[buffer(3)]],
+    const constant int& blocks [[buffer(4)]],
+    const constant int64_t* out_strides [[buffer(5)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint3 tpg [[threadgroups_per_grid]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int BN = 32;
+  constexpr int elem_per_thread = (D + BN - 1) / BN;
+  constexpr bool full_lanes = D % BN == 0;
+  const int lane_elems = full_lanes
+      ? elem_per_thread
+      : clamp(D - int(simd_lid) * elem_per_thread, 0, elem_per_thread);
+
+  typedef float U;
+
+  const int q_seq_idx = tid.x;
+  const int head_idx = tid.y;
+  const int batch_idx = tid.z;
+  const int64_t row =
+      (int64_t(batch_idx) * tpg.y + head_idx) * tpg.x + q_seq_idx;
+  partials += row * blocks * D + simd_lid * elem_per_thread;
+  sums += row * blocks;
+  maxs += row * blocks;
+  out += batch_idx * out_strides[0] + head_idx * out_strides[1] +
+      q_seq_idx * out_strides[2] + simd_lid * elem_per_thread;
+
+  U max_score = Limits<U>::finite_min;
+  for (int b = simd_lid; b < blocks; b += BN) {
+    max_score = max(max_score, maxs[b]);
+  }
+  max_score = simd_max(max_score);
+
+  U sum_exp_score = 0;
+  for (int b = simd_lid; b < blocks; b += BN) {
+    sum_exp_score += fast::exp(maxs[b] - max_score) * sums[b];
+  }
+  sum_exp_score = simd_sum(sum_exp_score);
+
+  U o[elem_per_thread] = {0};
+  for (int b = 0; b < blocks; b++) {
+    U factor = fast::exp(maxs[b] - max_score);
+    for (int i = 0; i < elem_per_thread; i++) {
+      if (full_lanes || i < lane_elems) {
+        o[i] += factor * static_cast<U>(partials[i]);
+      }
+    }
+    partials += D;
+  }
+
+  U scale = sum_exp_score == 0 ? 0 : 1 / sum_exp_score;
+  for (int i = 0; i < elem_per_thread; i++) {
+    if (full_lanes || i < lane_elems) {
+      out[i] = static_cast<T>(o[i] * scale);
     }
   }
 }
