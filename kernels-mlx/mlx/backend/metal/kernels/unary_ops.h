@@ -316,6 +316,9 @@ struct Sigmoid {
 struct Sign {
   template <typename T>
   T operator()(T x) thread {
+    if (x != x) {
+      return x; // NaN
+    }
     return (x > T(0)) - (x < T(0));
   };
   uint32_t operator()(uint32_t x) thread {
@@ -328,6 +331,13 @@ struct Sign {
     auto r = hypot(x.real, x.imag);
     return {x.real / r, x.imag / r};
   };
+};
+
+struct SignBit {
+  template <typename T>
+  bool operator()(T x) thread {
+    return metal::signbit(x);
+  }
 };
 
 struct Sin {
